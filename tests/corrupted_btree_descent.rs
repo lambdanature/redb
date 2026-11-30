@@ -481,3 +481,110 @@ fn cursor_reversals_do_not_exhaust_the_page_budget() {
     }
     assert!(cursor.next().unwrap().is_none());
 }
+
+// Opens a database whose table's branch pages all point to themselves, for the writes below.
+//
+// The pages are corrupted after a writable open, since a debug-assertions build of that open walks
+// every page and rejects the cycle before any write is reached. The cache is off, so writes read the
+// corrupted pages from the file rather than cached copies.
+fn open_with_cyclic_table(tmpfile: &tempfile::NamedTempFile) -> redb::Database {
+    use std::io::{Seek, SeekFrom, Write};
+
+    {
+        let db = redb::Database::create(tmpfile.path()).unwrap();
+        let txn = db.begin_write().unwrap();
+        {
+            let mut table = txn.open_table(T).unwrap();
+            // Enough entries that the table's tree has branch pages
+            for i in 0..5_000u64 {
+                table.insert(&i, &i).unwrap();
+            }
+        }
+        txn.commit().unwrap();
+    }
+
+    let pristine = std::fs::read(tmpfile.path()).unwrap();
+    // Keep the branch pages that are not in the system tree, which opening the database walks
+    let mut usable = vec![];
+    for offset in branch_page_offsets(&pristine) {
+        let mut data = pristine.clone();
+        make_self_referential(&mut data, offset);
+        std::fs::write(tmpfile.path(), &data).unwrap();
+        if opens_cleanly(tmpfile.path()) {
+            usable.push(offset);
+        }
+    }
+    assert!(
+        !usable.is_empty(),
+        "every branch page was in the system tree"
+    );
+    std::fs::write(tmpfile.path(), &pristine).unwrap();
+
+    let db = redb::Builder::new()
+        .set_cache_size(0)
+        .open(tmpfile.path())
+        .unwrap();
+    let mut corrupted = pristine;
+    let mut file = std::fs::OpenOptions::new()
+        .write(true)
+        .open(tmpfile.path())
+        .unwrap();
+    for &offset in &usable {
+        make_self_referential(&mut corrupted, offset);
+        file.seek(SeekFrom::Start(offset as u64)).unwrap();
+        file.write_all(&corrupted[offset..offset + PAGE_SIZE])
+            .unwrap();
+    }
+    file.sync_all().unwrap();
+    db
+}
+
+// Like get(), the writes below follow one path from the root, and must give up on a cycle rather
+// than recurse until the stack overflows, which aborts the process.
+//
+// They recurse once per level, and an unoptimized build needs more than the 2 MiB of a test thread
+// to reach MAX_BTREE_DEPTH, so this runs on a thread with the 8 MiB a main thread usually has.
+#[test]
+fn cyclic_branch_pointer_stops_writes() {
+    std::thread::Builder::new()
+        .stack_size(8 << 20)
+        .spawn(cyclic_branch_pointer_stops_writes_body)
+        .unwrap()
+        .join()
+        .unwrap();
+}
+
+fn cyclic_branch_pointer_stops_writes_body() {
+    let tmpfile = create_tempfile();
+    let db = open_with_cyclic_table(&tmpfile);
+
+    let txn = db.begin_write().unwrap();
+    {
+        let mut table = txn.open_table(T).unwrap();
+        assert!(matches!(
+            table.get_mut(&0u64),
+            Err(StorageError::Corrupted(_))
+        ));
+    }
+    txn.abort().unwrap();
+
+    let txn = db.begin_write().unwrap();
+    {
+        let mut table = txn.open_table(T).unwrap();
+        assert!(matches!(
+            table.insert(&10_000u64, &0u64),
+            Err(StorageError::Corrupted(_))
+        ));
+    }
+    txn.abort().unwrap();
+
+    let txn = db.begin_write().unwrap();
+    {
+        let mut table = txn.open_table(T).unwrap();
+        assert!(matches!(
+            table.remove(&0u64),
+            Err(StorageError::Corrupted(_))
+        ));
+    }
+    txn.abort().unwrap();
+}

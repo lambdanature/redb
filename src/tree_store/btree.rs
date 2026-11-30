@@ -614,17 +614,25 @@ impl<K: Key + 'static, V: Value + 'static> BtreeMut<K, V> {
                 root.checksum = DEFERRED;
                 new_page
             };
-            self.get_mut_helper(page_mut, query)
+            self.get_mut_helper(page_mut, query, 0)
         } else {
             Ok(None)
         }
     }
 
+    // Recursive, so bounded by depth like first_helper(): a corrupted branch pointer that leads
+    // back up the path would otherwise recurse until the stack overflows, copying a page each time
     fn get_mut_helper<'txn>(
         &'txn mut self,
         mut page: PageMut<'txn>,
         query: &[u8],
+        depth: usize,
     ) -> Result<Option<AccessGuardMut<'txn, V>>> {
+        if depth > MAX_BTREE_DEPTH {
+            return Err(StorageError::Corrupted(
+                "Btree exceeded maximum depth".to_string(),
+            ));
+        }
         let node_mem = page.memory();
         match node_mem[0] {
             LEAF => {
@@ -676,7 +684,7 @@ impl<K: Key + 'static, V: Value + 'static> BtreeMut<K, V> {
                     new_page
                 };
                 drop(page);
-                self.get_mut_helper(child_page_mut, query)
+                self.get_mut_helper(child_page_mut, query, depth + 1)
             }
             _ => unreachable!(),
         }

@@ -5,6 +5,8 @@
 * Fix iteration over a corrupted table that could run for hours without returning an entry or an
   error. It now returns `StorageError::Corrupted`. This cannot occur in normal operation, and only
   affects databases which were corrupted / externally modified.
+* Fix `get_mut()`, `insert()` and `remove()` on a corrupted table overflowing the stack, which
+  aborts the process. They now return `StorageError::Corrupted`.
 
 ## 5.0.1 - 2026-XX-XX
 * Change `Builder::set_check_integrity_on_open()` to apply to read-only opens as well. They verify
