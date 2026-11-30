@@ -1,8 +1,8 @@
 use crate::tree_store::btree_base::{
     BRANCH, BranchAccessor, BranchBuilder, BranchMutator, Checksum, DEFERRED, LEAF, LeafAccessor,
-    LeafBuilder, LeafMutator, OwnedEntryBuffer, RawBranchBuilder, branch_separator,
-    is_single_large_value, leaf_below_merge_threshold, leaf_split_required, pack_leaf_ranges,
-    retained_after_removals,
+    LeafBuilder, LeafMutator, MAX_BTREE_DEPTH, OwnedEntryBuffer, RawBranchBuilder,
+    branch_separator, is_single_large_value, leaf_below_merge_threshold, leaf_split_required,
+    pack_leaf_ranges, retained_after_removals,
 };
 use crate::tree_store::btree_mutator::DeletionResult::{
     DeletedBranch, DeletedSubtree, PartialBranch, PartialLeaf, Subtree,
@@ -12,7 +12,7 @@ use crate::tree_store::{
     AccessGuardMutInPlace, BtreeHeader, PageAllocator, PageHint, PageNumber, PageTracker,
 };
 use crate::types::{Key, Value};
-use crate::{AccessGuard, Result};
+use crate::{AccessGuard, Result, StorageError};
 use alloc::borrow::Cow;
 use alloc::sync::Arc;
 use alloc::vec;
@@ -20,6 +20,15 @@ use alloc::vec::Vec;
 use core::cmp::{max, min};
 use core::marker::PhantomData;
 use core::ops::Range;
+
+fn check_depth(depth: usize) -> Result {
+    if depth > MAX_BTREE_DEPTH {
+        return Err(StorageError::Corrupted(
+            "Btree exceeded maximum depth".to_string(),
+        ));
+    }
+    Ok(())
+}
 
 #[derive(Debug)]
 enum DeletionResult {
@@ -145,6 +154,7 @@ impl<'a, 'b, K: Key + 'static, V: Value + 'static> MutateHelper<'a, 'b, K, V> {
                 self.page_allocator.get_page(p, PageHint::None)?,
                 key,
                 allow_in_place,
+                0,
             )?;
             if found.is_none() {
                 // The tree was not modified; leave *self.root untouched so that any clean
@@ -685,6 +695,7 @@ impl<'a, 'b, K: Key + 'static, V: Value + 'static> MutateHelper<'a, 'b, K, V> {
                 key_bytes,
                 value_bytes,
                 true,
+                0,
             )?;
 
             let new_length = if result.old_value.is_some() {
@@ -728,7 +739,8 @@ impl<'a, 'b, K: Key + 'static, V: Value + 'static> MutateHelper<'a, 'b, K, V> {
     }
 
     // `rightmost` is true when every branch above descended into its last child, so the
-    // greatest key in this subtree is also the greatest in the tree
+    // greatest key in this subtree is also the greatest in the tree. Bounded by depth, since a
+    // corrupted branch pointer leading back up the path would otherwise overflow the stack.
     fn insert_helper(
         &mut self,
         page: PageImpl,
@@ -736,7 +748,9 @@ impl<'a, 'b, K: Key + 'static, V: Value + 'static> MutateHelper<'a, 'b, K, V> {
         key: &[u8],
         value: &[u8],
         rightmost: bool,
+        depth: usize,
     ) -> Result<InsertionResult<'a, V>> {
+        check_depth(depth)?;
         let node_mem = page.memory();
         Ok(match node_mem[0] {
             LEAF => {
@@ -1024,6 +1038,7 @@ impl<'a, 'b, K: Key + 'static, V: Value + 'static> MutateHelper<'a, 'b, K, V> {
                     key,
                     value,
                     rightmost && child_index == accessor.count_children() - 1,
+                    depth + 1,
                 )?;
 
                 // Skip-path: if child page number and checksum haven't changed,
@@ -1426,6 +1441,7 @@ impl<'a, 'b, K: Key + 'static, V: Value + 'static> MutateHelper<'a, 'b, K, V> {
         page: PageImpl,
         key: &[u8],
         allow_in_place: bool,
+        depth: usize,
     ) -> Result<(DeletionResult, Option<AccessGuard<'a, V>>)> {
         let original_page_number = page.get_page_number();
         let (child_index, child_page_number) = {
@@ -1437,6 +1453,7 @@ impl<'a, 'b, K: Key + 'static, V: Value + 'static> MutateHelper<'a, 'b, K, V> {
                 .get_page(child_page_number, PageHint::None)?,
             key,
             allow_in_place,
+            depth + 1,
         )?;
         if found.is_none() {
             // Subtree unchanged; caller identifies this via `found.is_none()`.
@@ -1796,17 +1813,19 @@ impl<'a, 'b, K: Key + 'static, V: Value + 'static> MutateHelper<'a, 'b, K, V> {
     }
 
     // Returns the page number of the sub-tree with this key deleted, or None if the sub-tree is empty.
-    // If key is not found, guaranteed not to modify the tree.
+    // If key is not found, guaranteed not to modify the tree. Bounded by depth like insert_helper().
     fn delete_helper(
         &mut self,
         page: PageImpl,
         key: &[u8],
         allow_in_place: bool,
+        depth: usize,
     ) -> Result<(DeletionResult, Option<AccessGuard<'a, V>>)> {
+        check_depth(depth)?;
         let node_mem = page.memory();
         match node_mem[0] {
             LEAF => self.delete_leaf_helper(page, key, allow_in_place),
-            BRANCH => self.delete_branch_helper(page, key, allow_in_place),
+            BRANCH => self.delete_branch_helper(page, key, allow_in_place, depth),
             _ => unreachable!(),
         }
     }
